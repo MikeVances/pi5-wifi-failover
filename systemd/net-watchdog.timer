@@ -1,0 +1,12 @@
+[Unit]
+Description=Network Watchdog Timer
+
+[Timer]
+# Wait 90s after boot before first run (let NM settle and auto-connect)
+OnBootSec=90
+# Run every 15 seconds after the previous run completes
+OnUnitActiveSec=15
+AccuracySec=3
+
+[Install]
+WantedBy=timers.target

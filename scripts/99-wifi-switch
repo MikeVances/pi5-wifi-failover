@@ -1,0 +1,100 @@
+#!/bin/bash
+# =============================================================================
+# 99-wifi-switch — NetworkManager Dispatcher Script
+# =============================================================================
+# Triggered instantly by NM on interface events (connectivity-change, up, down).
+# Reacts to ethernet connectivity changes in real time — no polling delay.
+#
+# Place in /etc/NetworkManager/dispatcher.d/99-wifi-switch
+# Must be owned by root and chmod 755.
+# =============================================================================
+
+# --- CONFIGURATION (must match net-watchdog.sh) ------------------------------
+ETH_IFACE="end1"
+AP_CONNECTION="pi5-hotspot"
+FALLBACK_CONNECTION="MikePhone"
+ETH_NM_CONNECTION="Wired connection 1"
+# -----------------------------------------------------------------------------
+
+IFACE=$1
+ACTION=$2
+STATE_FILE="/var/tmp/wifi-failover-mode"
+LOG="/var/log/wifi-failover.log"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') [$ACTION/$IFACE] $1" >> "$LOG"; }
+
+# Only handle relevant NM events
+case "$ACTION" in
+    connectivity-change|up|down) ;;
+    *) exit 0 ;;
+esac
+
+ETH_CONNECTIVITY=$(nmcli -t -f DEVICE,IP4-CONNECTIVITY dev 2>/dev/null \
+                   | grep "^${ETH_IFACE}:" | cut -d: -f2)
+ETH_STATE=$(nmcli -t -f DEVICE,STATE dev 2>/dev/null \
+            | grep "^${ETH_IFACE}:" | cut -d: -f2)
+CURRENT_MODE=$(cat "$STATE_FILE" 2>/dev/null)
+
+# Physical cable pull: NM reports "down" before connectivity check completes
+# Force connectivity to "none" so we don't wait for NM's slow portal check
+if [ "$ACTION" = "down" ] && [ "$IFACE" = "$ETH_IFACE" ]; then
+    ETH_CONNECTIVITY="none"
+fi
+
+log "ETH connectivity=$ETH_CONNECTIVITY state=$ETH_STATE mode=$CURRENT_MODE"
+
+# Guard: if wlan0 just came up while in client mode, ensure AP hotspot is not
+# occupying the interface (can happen after driver resets or NM quirks)
+if [ "$ACTION" = "up" ] && [ "$IFACE" = "wlan0" ] && [ "$CURRENT_MODE" = "client" ]; then
+    AP_STATE=$(nmcli -t -f NAME,STATE con show --active 2>/dev/null \
+               | grep "^${AP_CONNECTION}:" | cut -d: -f2)
+    if [ "$AP_STATE" = "activated" ]; then
+        log "WARN: AP hotspot on wlan0 in client mode — forcing down"
+        nmcli con down "$AP_CONNECTION" 2>/dev/null
+        nmcli con mod "$FALLBACK_CONNECTION" connection.autoconnect yes 2>/dev/null
+    fi
+    exit 0
+fi
+
+# --- ETHERNET HAS INTERNET ---------------------------------------------------
+if [ "$ETH_CONNECTIVITY" = "full" ]; then
+    if [ "$CURRENT_MODE" != "ap" ]; then
+        log "Ethernet online — switching to AP mode"
+        echo "ap" > "$STATE_FILE"
+        nmcli con mod "$ETH_NM_CONNECTION" ipv4.route-metric 100
+        nmcli con down "$FALLBACK_CONNECTION" 2>/dev/null
+        sleep 2
+        nmcli con up "$AP_CONNECTION"
+        log "AP mode activated (rc=$?)"
+    fi
+
+# --- ETHERNET OFFLINE --------------------------------------------------------
+elif [ "$ETH_CONNECTIVITY" = "none" ]; then
+    if [ "$CURRENT_MODE" != "client" ]; then
+        log "Ethernet offline — waiting for fallback WiFi auto-connect"
+        echo "client" > "$STATE_FILE"
+        nmcli con mod "$ETH_NM_CONNECTION" ipv4.route-metric 700
+
+        # Unblock fallback connection — NM may have blocked it after N failures
+        nmcli con mod "$FALLBACK_CONNECTION" connection.autoconnect yes 2>/dev/null
+
+        # Stop AP hotspot — frees wlan0 so NM can auto-connect to fallback
+        nmcli con down "$AP_CONNECTION" 2>/dev/null
+
+        # Poll for NM auto-connect (up to 90 seconds, every 5s)
+        for i in $(seq 1 18); do
+            sleep 5
+            STATE=$(nmcli -t -f NAME,STATE con show --active 2>/dev/null \
+                    | grep "^${FALLBACK_CONNECTION}:" | cut -d: -f2)
+            if [ "$STATE" = "activated" ]; then
+                log "Fallback WiFi connected (attempt $i)"
+                sleep 3
+                tailscale up --accept-routes
+                log "Tailscale up"
+                exit 0
+            fi
+        done
+        log "Fallback WiFi did not connect within 90s — enable hotspot on phone?"
+    fi
+fi
+# "limited" connectivity: dispatcher stays silent; watchdog handles slow cases

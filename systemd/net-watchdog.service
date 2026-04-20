@@ -1,0 +1,7 @@
+[Unit]
+Description=Network Watchdog (ping-based WiFi failover)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/net-watchdog.sh
